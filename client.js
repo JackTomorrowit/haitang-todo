@@ -28,8 +28,8 @@ window.__ModuleLoader__.load({
     /** Document-relative base of the Host API (see index.js). */
     const API_BASE = 'api/sidebarTodo';
     /** Bump CLIENT_BUILD whenever client.js changes, so the running page is identifiable. */
-    const CLIENT_VERSION = '1.3.47';
-    const CLIENT_BUILD = '2026-11-28T21:58';
+    const CLIENT_VERSION = '1.3.49';
+    const CLIENT_BUILD = '2026-12-02T15:35';
     /** Debounce before a change is written to this browser and the Host. */
     const SAVE_DELAY = 700;
 
@@ -362,6 +362,8 @@ window.__ModuleLoader__.load({
       '.dsh-todo-task--done{opacity:.5;text-decoration:line-through}',
       '.dsh-todo-task--overdue{border-left-color:var(--dsw-alias-state-warn-primary);',
       'color:var(--dsw-alias-state-warn-primary)}',
+      '.dsh-todo-task--today{border-left-color:var(--dsw-alias-state-success-primary)}',
+      '.dsh-todo-task--today.dsh-todo-task--overdue{border-left-color:var(--dsw-alias-state-warn-primary)}',
       '.dsh-todo-multiline{white-space:pre-line;overflow-wrap:anywhere;display:block}',
       '.dsh-todo-task-kind{display:block;margin-top:3px;font-size:10px;color:var(--dsw-alias-label-secondary)}',
       '.dsh-todo-add-zone{margin:auto 8px 4px;padding:9px;border:1px dashed var(--dsw-alias-border-l1);border-radius:7px;',
@@ -812,15 +814,21 @@ window.__ModuleLoader__.load({
       try {
         const raw = window.localStorage.getItem(STATE_KEY);
         if (!raw) return null;
-        return normalizeDocument(JSON.parse(raw));
+        const parsed = JSON.parse(raw);
+        if (parsed && parsed.__todoLocal === 2 && parsed.document) {
+          const document = normalizeDocument(parsed.document);
+          return document ? { document, savedAt: Number(parsed.savedAt) || 0, pending: Boolean(parsed.pending) } : null;
+        }
+        const document = normalizeDocument(parsed);
+        return document ? { document, savedAt: 0, pending: false } : null;
       } catch (error) {
         return null;
       }
     }
 
-    function writeLocalDocument(document) {
+    function writeLocalDocument(document, pending) {
       try {
-        window.localStorage.setItem(STATE_KEY, JSON.stringify(document));
+        window.localStorage.setItem(STATE_KEY, JSON.stringify({ __todoLocal: 2, savedAt: Date.now(), pending: Boolean(pending), document }));
         return true;
       } catch (error) {
         return false;
@@ -828,12 +836,13 @@ window.__ModuleLoader__.load({
     }
 
     /** Call one Host operation; resolves the parsed JSON or throws. */
-    async function callApi(operation, payload) {
+    async function callApi(operation, payload, options) {
       const url = new URL(API_BASE + '.' + operation, document.baseURI);
       const response = await fetch(url, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(payload || {}),
+        keepalive: Boolean(options && options.keepalive),
       });
       const data = await response.json().catch(() => null);
       if (!response.ok) {
@@ -1074,12 +1083,19 @@ window.__ModuleLoader__.load({
         model.nextRecordId = maxRecord + 1;
       };
 
-      model.persist = () => {
+      model.persist = (options) => {
+        const keepalive = Boolean(options && options.keepalive);
         const snapshot = documentOf();
-        model.storageBlocked = !writeLocalDocument(snapshot);
+        // Local copy is written before the request and marked pending until the Host acknowledges it.
+        model.storageBlocked = !writeLocalDocument(snapshot, true);
         model.saving = true;
         model.bump();
-        callApi('save', { document: snapshot, baseRev: model.baseRev })
+        try {
+          console.debug('[sidebar-todo] save sent', { tasks: snapshot.tasks.length, baseRev: model.baseRev, keepalive });
+        } catch (error) {
+          /* console may be unavailable */
+        }
+        callApi('save', { document: snapshot, baseRev: model.baseRev }, { keepalive })
           .then((data) => {
             model.hostError = false;
             model.saving = false;
@@ -1097,9 +1113,21 @@ window.__ModuleLoader__.load({
               const normalized = data.document ? normalizeDocument(data.document) : null;
               if (normalized) model.adopt(normalized);
             }
+            try {
+              console.debug('[sidebar-todo] save ok', data && data.rev);
+            } catch (error) {
+              /* console may be unavailable */
+            }
+            writeLocalDocument(documentOf(), false);
             model.bump();
           })
-          .catch(() => {
+          .catch((error) => {
+            try {
+              console.debug('[sidebar-todo] save failed', error && error.message);
+            } catch (inner) {
+              /* console may be unavailable */
+            }
+            writeLocalDocument(documentOf(), true);
             model.hostError = true;
             model.saving = false;
             if (model.rollbackMove) {
@@ -1115,6 +1143,13 @@ window.__ModuleLoader__.load({
 
       model.schedulePersist = () => {
         if (persistTimer) window.clearTimeout(persistTimer);
+        // Snapshot to this browser immediately so a crash/refresh before the debounce cannot lose the edit.
+        writeLocalDocument(documentOf(), true);
+        try {
+          console.debug('[sidebar-todo] save scheduled in ' + SAVE_DELAY + 'ms');
+        } catch (error) {
+          /* console may be unavailable */
+        }
         persistTimer = window.setTimeout(() => {
           persistTimer = 0;
           model.persist();
@@ -1122,11 +1157,18 @@ window.__ModuleLoader__.load({
       };
 
       model.flush = () => {
+        try {
+          console.debug('[sidebar-todo] flush on unload');
+        } catch (error) {
+          /* console may be unavailable */
+        }
+        // Always snapshot locally first: it survives even when the request is cancelled by the unload.
+        writeLocalDocument(documentOf(), true);
         if (persistTimer) {
           window.clearTimeout(persistTimer);
           persistTimer = 0;
-          model.persist();
         }
+        model.persist({ keepalive: true });
       };
 
       model.adopt = (document) => {
@@ -1150,7 +1192,8 @@ window.__ModuleLoader__.load({
       // ----- boot ----------------------------------------------------------
       model.bootstrap = () => {
         const local = readLocalDocument();
-        if (local) model.adopt(local);
+        if (local) model.adopt(local.document);
+        const localPending = Boolean(local && local.pending);
         callApi('load', {})
           .then((data) => {
             const remote = data && data.document ? normalizeDocument(data.document) : null;
@@ -1158,8 +1201,15 @@ window.__ModuleLoader__.load({
             if (data && typeof data.rev === 'string') model.baseRev = data.rev;
             if (data && typeof data.version === 'string') model.hostVersion = data.version;
             if (remote) {
-              model.adopt(remote);
-              writeLocalDocument(documentOf());
+              if (localPending) {
+                // A previous page closed before the Host acknowledged the save: keep the local
+                // changes and push them again (mergeDocumentsSafely unions both sides).
+                writeLocalDocument(documentOf(), true);
+                model.schedulePersist();
+              } else {
+                model.adopt(remote);
+                writeLocalDocument(documentOf(), false);
+              }
             } else if (seed) {
               model.tasks = seed.tasks;
               model.projects = seed.projects;
@@ -2390,10 +2440,17 @@ window.__ModuleLoader__.load({
 
           React.useEffect(() => {
             model.bootstrap();
-            const onBeforeUnload = () => model.flush();
-            window.addEventListener('beforeunload', onBeforeUnload);
+            const onUnload = () => model.flush();
+            const onVisibility = () => {
+              if (document && document.visibilityState === 'hidden') model.flush();
+            };
+            window.addEventListener('beforeunload', onUnload);
+            window.addEventListener('pagehide', onUnload);
+            if (typeof document !== 'undefined' && document.addEventListener) document.addEventListener('visibilitychange', onVisibility);
             return () => {
-              window.removeEventListener('beforeunload', onBeforeUnload);
+              window.removeEventListener('beforeunload', onUnload);
+              window.removeEventListener('pagehide', onUnload);
+              if (typeof document !== 'undefined' && document.removeEventListener) document.removeEventListener('visibilitychange', onVisibility);
               model.dispose();
             };
           }, []);
@@ -2720,6 +2777,7 @@ window.__ModuleLoader__.load({
                         if (taskDone) name += ' dsh-todo-task--done';
                         else if (task.carriedFrom !== null && task.carriedFrom !== undefined && task.carriedFrom !== '') name += ' dsh-todo-task--overdue';
                         if (model.dragKey && model.dragKey === task.occurrenceKey) name += ' dsh-todo-task--dragging';
+                        if (model.isToday(day.date)) name += ' dsh-todo-task--today';
                         return name;
                       })(),
                       draggable: true,
